@@ -101,3 +101,89 @@ describe("decompression bomb (declared size) - CVE-2026-39244", () => {
         expect(round.readFile("d.txt").equals(payload)).to.equal(true);
     });
 });
+
+// Regression test for GHSA-c6fg-446q-cg94:
+// the synchronous getData() path caps inflation at the entry's declared
+// uncompressed size (zlib maxOutputLength), but getDataAsync() streamed through
+// zlib.createInflateRaw, which ignores that option, and returned the whole
+// decompressed payload. A small, highly compressible entry whose declared size
+// is falsified to a tiny value must be rejected on the async path as well.
+
+// Build a real deflated single-entry zip of `payload`, then overwrite the
+// declared uncompressed size in both the local and the central header.
+function craftLyingSize(payload, declaredSize) {
+    const zip = new Zip();
+    zip.addFile("a.bin", payload);
+    const buf = Buffer.from(zip.toBuffer());
+    expect(zip.getEntries()[0].header.method, "payload must be DEFLATED").to.equal(8);
+    const eocd = buf.length - 22; // no archive comment
+    expect(buf.readUInt32LE(eocd)).to.equal(0x06054b50);
+    const cen = buf.readUInt32LE(eocd + 16);
+    expect(buf.readUInt32LE(cen)).to.equal(0x02014b50);
+    expect(buf.readUInt32LE(0)).to.equal(0x04034b50);
+    buf.writeUInt32LE(declaredSize >>> 0, 22); // local header uncompressed size
+    buf.writeUInt32LE(declaredSize >>> 0, cen + 24); // central header uncompressed size
+    return buf;
+}
+
+describe("decompression bomb (async size cap) - GHSA-c6fg-446q-cg94", () => {
+    const PAYLOAD = Buffer.alloc(4 * 1024 * 1024, 0x41); // 4 MiB of "A", deflates to a few KB
+
+    function expectCapped(declaredSize, done) {
+        const entry = new Zip(craftLyingSize(PAYLOAD, declaredSize)).getEntries()[0];
+        let calls = 0;
+        entry.getDataAsync((data, err) => {
+            calls++;
+            try {
+                expect(calls, "callback must fire exactly once").to.equal(1);
+                expect(err, "async read must fail instead of returning the inflated payload").to.be.an("error");
+                expect(err.message).to.match(/exceeds the declared uncompressed size/);
+                expect(data.length).to.equal(0);
+            } catch (e) {
+                return done(e);
+            }
+            // give a stray second callback a chance to show up before finishing
+            setImmediate(() => done(calls === 1 ? undefined : new Error("callback fired " + calls + " times")));
+        });
+    }
+
+    it("getDataAsync rejects an entry inflating past a small declared size", (done) => {
+        expectCapped(1, done);
+    });
+
+    it("getDataAsync rejects an entry inflating past a declared size of 0", (done) => {
+        expectCapped(0, done);
+    });
+
+    it("getDataAsync still reads a legitimate DEFLATED entry", (done) => {
+        const zip = new Zip();
+        const payload = Buffer.from("hello world ".repeat(5000));
+        zip.addFile("d.txt", payload);
+        const entry = new Zip(zip.toBuffer()).getEntry("d.txt");
+        entry.getDataAsync((data, err) => {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.equals(payload)).to.equal(true);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
+    });
+
+    it("still reads a genuinely empty DEFLATED entry declaring size 0", (done) => {
+        // empty raw-deflate stream (final fixed block, end-of-block); crc32("") === 0
+        const zip = new Zip(craftBomb(0, 8 /* DEFLATED */, Buffer.from([0x03, 0x00])));
+        const entry = zip.getEntries()[0];
+        expect(entry.getData().length).to.equal(0);
+        entry.getDataAsync((data, err) => {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.length).to.equal(0);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
+    });
+});
